@@ -10,11 +10,9 @@ const {
   baseName,
   relativePath,
   shellQuote,
-  statusInfo,
   parseStatus,
   parseWorktrees,
   makeStatusSignature,
-  parseDecorations,
   parseGraphCommits,
   buildGraphRows,
   gitRelDir,
@@ -43,7 +41,6 @@ module.exports = plugin.defineWindow((ctx) => {
   const depthRaw = Number(options.discoverDepth)
   const discoverDepth = Math.min(5, Math.max(1, Number.isFinite(depthRaw) ? depthRaw : 3))
   const GRAPH_PAGE = 50
-  const LANE_COLORS = ["avatar-blue", "avatar-green", "avatar-orange", "avatar-purple", "avatar-red", "avatar-cyan", "avatar-yellow", "avatar-pink"]
 
   const changed = ctx.CreateSignal()
   const hiddenStore = Store.Value("hiddenReposByScope", {})
@@ -123,15 +120,22 @@ module.exports = plugin.defineWindow((ctx) => {
     return Object.prototype.hasOwnProperty.call(hiddenMap(), id)
   }
 
+  function dropHiddenRepos() {
+    for (const repo of repos) {
+      if (!isHidden(repo.id)) continue
+      if (selectedRepoId === repo.id) selectedRepoId = ""
+      delete graphs[repo.id]
+      delete messages[repo.id]
+    }
+    repos = repos.filter((repo) => !isHidden(repo.id))
+    sortRepos()
+  }
+
   function hideRepo(repo) {
     const next = { ...hiddenMap() }
     next[repo.id] = { root: repo.root, name: repo.name || baseName(repo.root), rel: repo.rel || "" }
     saveHidden(next)
-    repos = repos.filter((item) => item.id !== repo.id)
-    if (selectedRepoId === repo.id) selectedRepoId = ""
-    delete graphs[repo.id]
-    delete messages[repo.id]
-    sortRepos()
+    dropHiddenRepos()
     const current = selectedRepo()
     if (current && graphOpen && !graphs[current.id]) {
       task.spawn(() => loadGraph(current, GRAPH_PAGE, false))
@@ -396,7 +400,8 @@ module.exports = plugin.defineWindow((ctx) => {
   async function ensureRemotePosix(cwd) {
     if (remotePosix === true) return
     const probe = await runShellRemote("uname -s", cwd, 10)
-    if (!probe.ok || !String(probe.stdout || "").trim()) throw new Error(t("remote.unsupported"))
+    const system = String(probe.stdout || "").trim()
+    if (!probe.ok || !/^(Darwin|Linux|FreeBSD|OpenBSD|NetBSD)$/.test(system)) throw new Error(t("remote.unsupported"))
     remotePosix = true
   }
 
@@ -692,6 +697,7 @@ module.exports = plugin.defineWindow((ctx) => {
       return
     }
 
+    lastDiscoveryAt = Date.now()
     if (showLoading || repos.length === 0) loading = true
     changed.Fire()
 
@@ -754,7 +760,6 @@ module.exports = plugin.defineWindow((ctx) => {
         repos = next
         sortRepos()
         scanningError = ""
-        lastDiscoveryAt = Date.now()
         const current = selectedRepo()
         if (current && graphOpen && !graphs[current.id]) {
           task.spawn(() => loadGraph(current, GRAPH_PAGE, false))
@@ -2073,7 +2078,10 @@ module.exports = plugin.defineWindow((ctx) => {
     if (autoTimer) task.cancel(autoTimer)
   })
 
-  hiddenStore.Changed.Connect(() => changed.Fire())
+  hiddenStore.Changed.Connect(() => {
+    dropHiddenRepos()
+    changed.Fire()
+  })
 
   Sessions.RoutedChanged.Connect((session) => {
     const next = session && typeof session.directory === "string" ? session.directory : ""

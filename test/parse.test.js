@@ -7,6 +7,7 @@ const {
   parseStatus,
   parseWorktrees,
   parseDecorations,
+  parseGraphCommits,
   parseStatusBatch,
   gitRelDir,
   validRelDir,
@@ -99,4 +100,35 @@ test("validRelDir rejects hidden, skipped and parent-escaping paths", () => {
   assert.equal(validRelDir(".hidden/x"), false)
   assert.equal(validRelDir("node_modules/pkg"), false)
   assert.equal(validRelDir(""), false)
+})
+
+test("parseGraphCommits reads hash, parents, author, subject, body and diff stats", () => {
+  const record = (fields) => fields.join("\x1f")
+  const stdout =
+    "\x1e" +
+    record([
+      "a1b2c3d4e5f6",
+      "0123456789ab fedcba987654",
+      "Ann",
+      "ann@example.com",
+      "1700000000",
+      "HEAD -> main",
+      "Fix parser\n\nLonger body text\n 2 files changed, 3 insertions(+), 1 deletion(-)",
+    ]) +
+    "\x1e" +
+    record(["ffeeddccbbaa", "", "Bob", "bob@example.com", "1690000000", "", "Initial commit"])
+  const commits = parseGraphCommits(stdout, ["origin"])
+  assert.equal(commits.length, 2)
+  assert.equal(commits[0].hash, "a1b2c3d4e5f6")
+  assert.equal(commits[0].short, "a1b2c3d")
+  assert.deepEqual(commits[0].parents, ["0123456789ab", "fedcba987654"])
+  assert.equal(commits[0].author, "Ann")
+  assert.equal(commits[0].subject, "Fix parser")
+  assert.equal(commits[0].body, "Longer body text")
+  assert.equal(commits[0].files, 2)
+  assert.equal(commits[0].insertions, 3)
+  assert.equal(commits[0].deletions, 1)
+  assert.deepEqual(commits[1].parents, [])
+  assert.equal(commits[1].subject, "Initial commit")
+  assert.equal(commits[1].files, 0)
 })
