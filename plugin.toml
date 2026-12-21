@@ -1,7 +1,10 @@
 id = "git-panel"
 name = "Git"
-version = "0.5.3"
-contract = "1.15"
+version = "0.6.0"
+contract = "1.22"
 description = "Repositories, branches, worktrees, pull/push/fetch and auto-fetch"
 entry = "init.js"
-capabilities = ["process"]
+capabilities = ["process", "server-write"]
+
+[[stores]]
+name = "hiddenReposByScope"
