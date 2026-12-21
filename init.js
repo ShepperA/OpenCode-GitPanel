@@ -1222,7 +1222,6 @@ module.exports = plugin.defineWindow((ctx) => {
         cursor: "pointer",
         role: "button",
         label: fileBase,
-        help: display,
         onPress: () => {
           task.spawn(() => openFileDiff(repo, worktree, file, staged))
         },
@@ -1334,7 +1333,6 @@ module.exports = plugin.defineWindow((ctx) => {
         color: worktree.detached ? "text-weak" : "text-strong",
         noWrap: true,
         truncate: true,
-        help: branchLabel,
         grow: isMain ? undefined : 1,
         minW: isMain ? undefined : 0,
         maxW: isMain ? 160 : undefined,
@@ -2099,12 +2097,7 @@ module.exports = plugin.defineWindow((ctx) => {
         ]),
       ],
     )
-    return ui.col({ key: "row-wrap-" + commit.hash, w: "full", gap: 0 }, [
-      ui.tooltip({ key: "tip-" + commit.hash, side: "bottom", align: "start", gap: 4 }, [
-        rowNode,
-        commitDetailsNode(commit),
-      ]),
-    ])
+    return ui.tooltip({ key: "tip-" + commit.hash, side: "bottom", align: "start", gap: 4 }, [rowNode, commitDetailsNode(commit)])
   }
 
   function panelHeight(props) {
@@ -2299,7 +2292,6 @@ module.exports = plugin.defineWindow((ctx) => {
               minW: 0,
               noWrap: true,
               truncate: true,
-              help: entry.root || id,
             }),
             ui.button({
               key: "show",
