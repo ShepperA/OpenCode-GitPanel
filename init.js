@@ -1,5 +1,26 @@
 const plugin = require("@opencode/plugin")
 const ui = require("@opencode/ui")
+const {
+  SKIP_DIRS,
+  isWindowsPath,
+  normPath,
+  toNative,
+  pathKey,
+  joinPath,
+  baseName,
+  relativePath,
+  shellQuote,
+  statusInfo,
+  parseStatus,
+  parseWorktrees,
+  makeStatusSignature,
+  parseDecorations,
+  parseGraphCommits,
+  buildGraphRows,
+  gitRelDir,
+  validRelDir,
+  parseStatusBatch,
+} = require("./lib/parse")
 
 module.exports = plugin.defineWindow((ctx) => {
   const I18n = ctx.GetService("I18n")
@@ -25,7 +46,7 @@ module.exports = plugin.defineWindow((ctx) => {
   const LANE_COLORS = ["avatar-blue", "avatar-green", "avatar-orange", "avatar-purple", "avatar-red", "avatar-cyan", "avatar-yellow", "avatar-pink"]
 
   const changed = ctx.CreateSignal()
-  const hiddenStore = Store.Value("hiddenRepos", {})
+  const hiddenStore = Store.Value("hiddenReposByScope", {})
 
   let directory = ""
   let hiddenOpen = false
@@ -45,6 +66,7 @@ module.exports = plugin.defineWindow((ctx) => {
   let diffSeq = 0
   let selectedRepoId = ""
   let lastDiscoveryAt = 0
+  let remotePosix = null
   let graphOpen = true
   const graphs = {}
 
@@ -62,53 +84,16 @@ module.exports = plugin.defineWindow((ctx) => {
     return pad2(date.getHours()) + ":" + pad2(date.getMinutes())
   }
 
-  function isWindowsPath(path) {
-    return /^[A-Za-z]:[\\/]/.test(path) || path.indexOf("\\") >= 0
-  }
 
-  function normPath(path) {
-    return String(path || "").replace(/\\/g, "/").replace(/\/+$/, "")
-  }
 
-  function toNative(path) {
-    const value = String(path || "").trim()
-    if (!value) return ""
-    if (isWindowsPath(value)) return value.replace(/\//g, "\\")
-    return value
-  }
 
-  function pathKey(path) {
-    const normalized = normPath(path)
-    return isWindowsPath(path) ? normalized.toLowerCase() : normalized
-  }
 
-  function joinPath(root, rel) {
-    if (!rel) return root
-    const sep = isWindowsPath(root) ? "\\" : "/"
-    return root.replace(/[\\/]+$/, "") + sep + rel.replace(/\//g, sep)
-  }
 
   function worktreeKey(repo, path) {
     return repo.id + "|" + pathKey(path)
   }
 
-  function baseName(path) {
-    const normalized = normPath(path)
-    const parts = normalized.split("/")
-    return parts[parts.length - 1] || normalized
-  }
 
-  function relativePath(root, target) {
-    const rootNorm = normPath(root)
-    const targetNorm = normPath(target)
-    const rootKey = pathKey(root)
-    const targetKey = pathKey(target)
-    if (targetKey === rootKey) return "."
-    if (targetKey.indexOf(rootKey + "/") === 0) {
-      return targetNorm.slice(rootNorm.length + 1) || "."
-    }
-    return targetNorm
-  }
 
   function routedDirectory() {
     try {
@@ -118,10 +103,20 @@ module.exports = plugin.defineWindow((ctx) => {
     return directory
   }
 
+  function scopeKey() {
+    return pathKey(directory || routedDirectory())
+  }
+
   function hiddenMap() {
-    const value = hiddenStore.Get()
-    if (value && typeof value === "object" && !Array.isArray(value)) return value
-    return {}
+    const all = hiddenStore.Get()
+    const scoped = all && typeof all === "object" && !Array.isArray(all) ? all[scopeKey()] : undefined
+    return scoped && typeof scoped === "object" && !Array.isArray(scoped) ? scoped : {}
+  }
+
+  function saveHidden(next) {
+    const all = { ...(hiddenStore.Get() || {}) }
+    all[scopeKey()] = next
+    hiddenStore.Set(all)
   }
 
   function isHidden(id) {
@@ -131,7 +126,7 @@ module.exports = plugin.defineWindow((ctx) => {
   function hideRepo(repo) {
     const next = { ...hiddenMap() }
     next[repo.id] = { root: repo.root, name: repo.name || baseName(repo.root), rel: repo.rel || "" }
-    hiddenStore.Set(next)
+    saveHidden(next)
     repos = repos.filter((item) => item.id !== repo.id)
     if (selectedRepoId === repo.id) selectedRepoId = ""
     delete graphs[repo.id]
@@ -148,7 +143,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const entry = hiddenMap()[id]
     const next = { ...hiddenMap() }
     delete next[id]
-    hiddenStore.Set(next)
+    saveHidden(next)
     changed.Fire()
     if (!entry || !entry.root) {
       task.spawn(() => refreshAll(false, true))
@@ -189,11 +184,6 @@ module.exports = plugin.defineWindow((ctx) => {
     })
   }
 
-  function shellQuote(value) {
-    const text = String(value)
-    if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(text)) return text
-    return "'" + text.replace(/'/g, "'\\''") + "'"
-  }
 
   function responseData(response) {
     const body = response && response.json
@@ -388,175 +378,26 @@ module.exports = plugin.defineWindow((ctx) => {
     return text.length > 400 ? text.slice(0, 400) + "…" : text
   }
 
-  function statusInfo(code) {
-    if (code === "M") return { letter: "M", color: "status-warning", deleted: false }
-    if (code === "A") return { letter: "A", color: "status-success", deleted: false }
-    if (code === "D") return { letter: "D", color: "status-danger", deleted: true }
-    if (code === "R") return { letter: "R", color: "status-info", deleted: false }
-    if (code === "C") return { letter: "C", color: "status-info", deleted: false }
-    if (code === "T") return { letter: "T", color: "status-info", deleted: false }
-    if (code === "?") return { letter: "U", color: "status-success", deleted: false }
-    return { letter: code || "?", color: "text-weak", deleted: false }
+
+
+
+
+  const GIT_FILES_MARK = "__GIT_PANEL_GIT_FILES__"
+
+
+
+  async function isStandaloneRepoFile(abs) {
+    const res = await runGit(abs, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"], 10)
+    if (!res.ok) return false
+    const [gitDir, commonDir] = String(res.stdout || "").trim().split(/\r?\n/)
+    return !!gitDir && !!commonDir && pathKey(gitDir) === pathKey(commonDir)
   }
 
-  function parseStatus(stdout) {
-    const tokens = String(stdout || "").split("\0")
-    const out = {
-      branch: "",
-      upstream: "",
-      ahead: 0,
-      behind: 0,
-      detached: false,
-      dirty: 0,
-      staged: 0,
-      unstaged: 0,
-      untracked: 0,
-      stagedFiles: [],
-      workingFiles: [],
-    }
-    let index = 0
-    if (tokens.length && tokens[0].indexOf("## ") === 0) {
-      let info = tokens[0].slice(3).trim()
-      index = 1
-      let bracket = ""
-      const bracketAt = info.lastIndexOf(" [")
-      if (bracketAt >= 0 && info.charAt(info.length - 1) === "]") {
-        bracket = info.slice(bracketAt + 2, -1)
-        info = info.slice(0, bracketAt).trim()
-      }
-      if (bracket) {
-        for (const part of bracket.split(", ")) {
-          if (part.indexOf("ahead ") === 0) out.ahead = parseInt(part.slice(6), 10) || 0
-          else if (part.indexOf("behind ") === 0) out.behind = parseInt(part.slice(7), 10) || 0
-        }
-      }
-      if (info.indexOf("HEAD (no branch)") === 0) {
-        out.branch = "HEAD"
-        out.detached = true
-      } else {
-        if (info.indexOf("No commits yet on ") === 0) info = info.slice("No commits yet on ".length)
-        const dots = info.indexOf("...")
-        if (dots >= 0) {
-          out.branch = info.slice(0, dots).trim()
-          out.upstream = info.slice(dots + 3).trim()
-        } else {
-          out.branch = info.trim()
-        }
-      }
-    }
-    for (; index < tokens.length; index++) {
-      const token = tokens[index]
-      if (!token) continue
-      if (token.indexOf("## ") === 0) continue
-      if (token.length < 3) continue
-      const xy = token.slice(0, 2)
-      const path = token.slice(3)
-      let oldPath = ""
-      if (xy.charAt(0) === "R" || xy.charAt(0) === "C") {
-        const next = tokens[index + 1]
-        if (next !== undefined) {
-          oldPath = next
-          index++
-        }
-      }
-      out.dirty++
-      if (xy === "??") {
-        out.untracked++
-        const info = statusInfo("?")
-        out.workingFiles.push({
-          path,
-          oldPath,
-          code: "?",
-          letter: info.letter,
-          color: info.color,
-          deleted: false,
-          untracked: true,
-        })
-        continue
-      }
-      const conflict = xy === "DD" || xy === "AU" || xy === "UD" || xy === "UA" || xy === "DU" || xy === "AA" || xy === "UU"
-      if (conflict) {
-        out.unstaged++
-        out.workingFiles.push({
-          path,
-          oldPath,
-          code: "!",
-          letter: "!",
-          color: "status-danger",
-          deleted: false,
-          conflict: true,
-        })
-        continue
-      }
-      if (xy.charAt(0) !== " " && xy.charAt(0) !== "?") {
-        out.staged++
-        const info = statusInfo(xy.charAt(0))
-        out.stagedFiles.push({
-          path,
-          oldPath,
-          code: xy.charAt(0),
-          letter: info.letter,
-          color: info.color,
-          deleted: info.deleted,
-        })
-      }
-      if (xy.charAt(1) !== " " && xy.charAt(1) !== "?") {
-        out.unstaged++
-        const info = statusInfo(xy.charAt(1))
-        out.workingFiles.push({
-          path,
-          oldPath,
-          code: xy.charAt(1),
-          letter: info.letter,
-          color: info.color,
-          deleted: info.deleted,
-          untracked: false,
-        })
-      }
-    }
-    return out
-  }
-
-  function parseWorktrees(stdout) {
-    const raw = String(stdout || "").replace(/\r\n/g, "\n").trim()
-    if (!raw) return []
-    const result = []
-    for (const block of raw.split(/\n\n+/)) {
-      const lines = block.split("\n")
-      let path = ""
-      let branch = ""
-      let detached = false
-      let bare = false
-      let prunable = false
-      for (const line of lines) {
-        if (line.indexOf("worktree ") === 0) path = toNative(line.slice(9).trim())
-        else if (line.indexOf("branch ") === 0) branch = line.slice(7).trim().replace(/^refs\/heads\//, "")
-        else if (line === "detached") detached = true
-        else if (line === "bare") bare = true
-        else if (line.indexOf("prunable") === 0) prunable = true
-      }
-      if (!path) continue
-      result.push({ path, branch, detached, bare, prunable })
-    }
-    return result
-  }
-
-  const SKIP_DIRS = {
-    node_modules: true,
-    dist: true,
-    build: true,
-    out: true,
-    target: true,
-    vendor: true,
-    coverage: true,
-    ".git": true,
-    ".cache": true,
-    ".idea": true,
-    ".vs": true,
-    ".venv": true,
-    venv: true,
-    bin: true,
-    obj: true,
+  async function ensureRemotePosix(cwd) {
+    if (remotePosix === true) return
+    const probe = await runShellRemote("uname -s", cwd, 10)
+    if (!probe.ok || !String(probe.stdout || "").trim()) throw new Error(t("remote.unsupported"))
+    remotePosix = true
   }
 
   async function discoverRepos(root, onFound) {
@@ -586,17 +427,16 @@ module.exports = plugin.defineWindow((ctx) => {
       }
       if (!Array.isArray(entries) || entries.length === 0) return
 
-      let isRepo = false
+      let gitEntry = null
       for (const entry of entries) {
-        if (entry && entry.name === ".git" && entry.isDir) {
-          isRepo = true
+        if (entry && entry.name === ".git") {
+          gitEntry = entry
           break
         }
       }
-      if (isRepo) {
+      if (gitEntry) {
         const abs = joinPath(root, rel)
-        remember(abs)
-        if (isHidden(pathKey(abs))) return
+        if (gitEntry.isDir || (await isStandaloneRepoFile(abs))) remember(abs)
       }
 
       if (depth >= discoverDepth) return
@@ -611,27 +451,31 @@ module.exports = plugin.defineWindow((ctx) => {
 
     let foundByFind = false
     if (isRemoteServer()) {
+      await ensureRemotePosix(root)
       const pruneNames = Object.keys(SKIP_DIRS).filter((name) => name !== ".git" && name.charAt(0) !== ".")
       const pruneGroup = pruneNames.map((name) => "-name " + shellQuote(name)).join(" -o ")
-      const expression = `find . -mindepth 1 -maxdepth ${discoverDepth + 1} \\( -name '.*' ! -name .git \\) -prune -o \\( ${pruneGroup} \\) -prune -o -name .git -type d -print0 -prune 2>/dev/null`
+      const walk = `find . -mindepth 1 -maxdepth ${discoverDepth + 1} \\( -name '.*' ! -name .git \\) -prune -o \\( ${pruneGroup} \\) -prune -o -name .git`
+      const expression = `${walk} -type d -print0 -prune 2>/dev/null; printf '\\000${GIT_FILES_MARK}\\000'; ${walk} -type f -print0 2>/dev/null`
       const res = await runShellRemote(expression, root, 20)
       if (res.ok || String(res.stdout || "").trim()) {
         foundByFind = true
-        for (const raw of String(res.stdout || "").split("\u0000")) {
+        const text = String(res.stdout || "")
+        const markAt = text.indexOf("\u0000" + GIT_FILES_MARK + "\u0000")
+        const dirPart = markAt >= 0 ? text.slice(0, markAt) : text
+        const filePart = markAt >= 0 ? text.slice(markAt + GIT_FILES_MARK.length + 2) : ""
+        for (const raw of dirPart.split("\u0000")) {
           if (found.length >= 80) break
-          let rel = normPath(raw)
-          if (!rel) continue
-          if (rel.indexOf("./") === 0) rel = rel.slice(2)
-          if (rel === ".git") {
-            remember(root)
-            continue
-          }
-          if (!rel.endsWith("/.git")) continue
-          const relDir = rel.slice(0, -5)
-          if (!relDir || relDir.charAt(0) === "/") continue
-          const parts = relDir.split("/")
-          if (parts.some((part) => !part || part === "." || part === ".." || part.charAt(0) === "." || SKIP_DIRS[part])) continue
-          remember(joinPath(root, relDir))
+          const relDir = gitRelDir(raw)
+          if (relDir === null) continue
+          if (relDir === "") remember(root)
+          else if (validRelDir(relDir)) remember(joinPath(root, relDir))
+        }
+        for (const raw of filePart.split("\u0000")) {
+          if (found.length >= 80) break
+          const relDir = gitRelDir(raw)
+          if (relDir === null || relDir === "" || !validRelDir(relDir)) continue
+          const abs = joinPath(root, relDir)
+          if (await isStandaloneRepoFile(abs)) remember(abs)
         }
       }
     }
@@ -648,17 +492,6 @@ module.exports = plugin.defineWindow((ctx) => {
     return found
   }
 
-  function makeStatusSignature(ok, code, statusText, commitText) {
-    return (
-      (ok ? "ok" : "err") +
-      "|" +
-      (code === undefined || code === null ? "" : String(code)) +
-      "|" +
-      String(statusText || "") +
-      "|" +
-      String(commitText || "")
-    )
-  }
 
   async function loadRepo(root, dir) {
     const wtResult = await runGit(root, ["worktree", "list", "--porcelain"], 15)
@@ -788,19 +621,9 @@ module.exports = plugin.defineWindow((ctx) => {
     })
     const res = await runShellRemote(lines.join("; "), directory || routedDirectory(), 30)
     if (!res.ok && !String(res.stdout || "").trim()) return false
-    const blocks = String(res.stdout || "").split(nextMark)
     let changedAny = false
-    for (let i = 0; i < worktrees.length; i++) {
-      const block = blocks[i]
-      if (block === undefined) break
-      const at = block.lastIndexOf(statusEnd)
-      if (at < 0) continue
-      const statusText = block.slice(0, at)
-      const rest = block.slice(at + statusEnd.length)
-      const nl = rest.indexOf("\n")
-      const code = parseInt(nl >= 0 ? rest.slice(0, nl) : rest, 10)
-      const commitText = nl >= 0 ? rest.slice(nl + 1) : ""
-      if (applyWorktreeStatus(worktrees[i], statusText, code, commitText)) changedAny = true
+    for (const item of parseStatusBatch(res.stdout, worktrees.length, statusEnd, nextMark)) {
+      if (applyWorktreeStatus(worktrees[item.index], item.statusText, item.code, item.commitText)) changedAny = true
     }
     return changedAny
   }
@@ -842,7 +665,7 @@ module.exports = plugin.defineWindow((ctx) => {
     if (dir) directory = dir
     const scanDir = directory
 
-    if (!rescan && repos.length > 0) {
+    if (!rescan) {
       let statusChanged = false
       const hadError = scanningError !== ""
       try {
@@ -1675,178 +1498,8 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
-  function parseDecorations(text, remotes) {
-    const refs = []
-    const raw = String(text || "").trim()
-    if (!raw) return refs
-    const remoteSet = {}
-    for (const remote of remotes || []) remoteSet[remote] = true
-    for (const piece of raw.split(", ")) {
-      let name = piece.trim()
-      if (!name) continue
-      let kind = "local"
-      let head = false
-      if (name.indexOf("HEAD -> ") === 0) {
-        head = true
-        name = name.slice(8).trim()
-      } else if (name === "HEAD") {
-        kind = "head"
-        head = true
-      }
-      if (name.indexOf("tag: ") === 0) {
-        kind = "tag"
-        name = name.slice(5).trim()
-      } else if (kind !== "head") {
-        const slash = name.indexOf("/")
-        if (slash > 0 && remoteSet[name.slice(0, slash)]) kind = "remote"
-      }
-      if (name) refs.push({ name, kind, head })
-    }
-    return refs
-  }
 
-  function parseGraphCommits(stdout, remotes) {
-    const parts = String(stdout || "").split("\x1e")
-    const commits = []
-    for (const part of parts) {
-      const raw = part.replace(/^\n+/, "")
-      if (!raw) continue
-      const fields = raw.split("\x1f")
-      const hash = fields[0]
-      if (!hash) continue
-      const parents = fields[1] && fields[1].trim() ? fields[1].trim().split(/\s+/) : []
-      const author = fields[2] || ""
-      const email = fields[3] || ""
-      const timestamp = parseInt(fields[4], 10)
-      const decorations = fields[5] || ""
-      let message = fields.slice(6).join("\x1f").replace(/\r\n/g, "\n")
-      let files = 0
-      let insertions = 0
-      let deletions = 0
-      const cleaned = message.replace(/\s+$/, "")
-      const statMatch = /(?:^|\n)\s*(\d+) files? changed(?:, (\d+) insertions?\(\+\))?(?:, (\d+) deletions?\(-\))?\s*$/.exec(cleaned)
-      if (statMatch) {
-        files = parseInt(statMatch[1], 10) || 0
-        insertions = parseInt(statMatch[2] || "0", 10) || 0
-        deletions = parseInt(statMatch[3] || "0", 10) || 0
-        message = cleaned.slice(0, statMatch.index).replace(/\s+$/, "")
-      } else {
-        message = cleaned
-      }
-      const lines = message.split("\n")
-      const subject = lines[0] || ""
-      const body = lines.slice(1).join("\n").trim()
-      commits.push({
-        hash,
-        short: hash.slice(0, 7),
-        parents,
-        author,
-        email,
-        time: Number.isFinite(timestamp) ? timestamp * 1000 : 0,
-        refs: parseDecorations(decorations, remotes),
-        subject,
-        body,
-        fullMessage: message,
-        files,
-        insertions,
-        deletions,
-      })
-    }
-    return commits
-  }
 
-  function buildGraphRows(commits) {
-    const rows = []
-    const heads = []
-    const colors = []
-    let colorSeq = 0
-    const nextColor = () => LANE_COLORS[colorSeq++ % LANE_COLORS.length]
-    for (const commit of commits) {
-      const before = heads.slice()
-      const beforeColors = colors.slice()
-      const matches = []
-      for (let i = 0; i < heads.length; i++) {
-        if (heads[i] === commit.hash) matches.push(i)
-      }
-      let lane = matches.length ? matches[0] : -1
-      if (lane < 0) {
-        lane = heads.indexOf(null)
-        if (lane < 0) {
-          lane = heads.length
-          heads.push(null)
-          colors.push(nextColor())
-          before.push(null)
-          beforeColors.push(colors[lane])
-        }
-        heads[lane] = commit.hash
-      }
-      if (!colors[lane]) colors[lane] = nextColor()
-      const laneColor = colors[lane]
-      const converge = []
-      for (const i of matches) {
-        if (i !== lane) {
-          converge.push(i)
-          heads[i] = null
-        }
-      }
-      const parents = commit.parents || []
-      const merges = []
-      if (parents.length === 0) {
-        heads[lane] = null
-      } else {
-        heads[lane] = parents[0]
-        for (let p = 1; p < parents.length; p++) {
-          const parent = parents[p]
-          let target = -1
-          for (let i = 0; i < heads.length; i++) {
-            if (heads[i] === parent) {
-              target = i
-              break
-            }
-          }
-          if (target < 0) {
-            target = heads.indexOf(null)
-            if (target < 0) {
-              target = heads.length
-              heads.push(null)
-              colors.push(nextColor())
-              before.push(null)
-              beforeColors.push(colors[target])
-            }
-            heads[target] = parent
-          }
-          if (target !== lane) merges.push(target)
-        }
-      }
-      while (before.length < heads.length) {
-        before.push(null)
-        beforeColors.push(colors[before.length - 1] || laneColor)
-      }
-      while (colors.length < heads.length) colors.push(laneColor)
-      rows.push({
-        commit,
-        lane,
-        color: laneColor,
-        before,
-        after: heads.slice(),
-        beforeColors,
-        laneColors: colors.slice(),
-        converge,
-        merges,
-      })
-    }
-    let maxLane = 0
-    for (const row of rows) {
-      if (row.lane > maxLane) maxLane = row.lane
-      if (row.before.length - 1 > maxLane) maxLane = row.before.length - 1
-      if (row.after.length - 1 > maxLane) maxLane = row.after.length - 1
-      for (const i of row.converge) if (i > maxLane) maxLane = i
-      for (const i of row.merges) if (i > maxLane) maxLane = i
-    }
-    const laneW = maxLane > 7 ? Math.max(8, Math.floor(100 / (maxLane + 1))) : 14
-    const graphW = 7 + maxLane * laneW + 9
-    return { rows, maxLane, laneW, graphW }
-  }
 
   async function loadGraph(repo, limit, force) {
     if (!repo || stopped) return
@@ -2420,8 +2073,11 @@ module.exports = plugin.defineWindow((ctx) => {
     if (autoTimer) task.cancel(autoTimer)
   })
 
+  hiddenStore.Changed.Connect(() => changed.Fire())
+
   Sessions.RoutedChanged.Connect((session) => {
     const next = session && typeof session.directory === "string" ? session.directory : ""
+    remotePosix = null
     if (next && next !== directory) {
       directory = next
       task.spawn(() => refreshAll(false, true))
@@ -2444,7 +2100,7 @@ module.exports = plugin.defineWindow((ctx) => {
       if (state !== "visible" && state !== "selected") continue
       const dir = routedDirectory()
       if (dir) directory = dir
-      const rescan = repos.length === 0 || Date.now() - lastDiscoveryAt > 60000
+      const rescan = lastDiscoveryAt === 0 || Date.now() - lastDiscoveryAt > 60000
       await refreshAll(false, rescan)
     }
   })
@@ -2475,7 +2131,8 @@ module.exports = plugin.defineWindow((ctx) => {
       if (dir) directory = dir
       task.spawn(() => refreshAll(false, Date.now() - lastDiscoveryAt > 15000))
     },
-    render: (view, props) => view.Memo("git-panel", changed.Version(), () => panelNode(props)),
+    render: (view, props) =>
+      view.Memo("git-panel", changed.Version() + ":" + Math.round(props.height || 0), () => panelNode(props)),
   })
 
   ctx.AddPanel({

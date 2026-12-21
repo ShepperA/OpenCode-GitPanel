@@ -61,6 +61,7 @@
   "sync.pull": "Скачать входящие: {{count}}",
   "sync.push": "Отправить исходящие: {{count}}",
   "sync.both": "Скачать входящие: {{behind}}, отправить исходящие: {{ahead}}",
+  "remote.unsupported": "Для удалённого Git нужен сервер на macOS или Linux с POSIX-оболочкой.",
   "toast.error": "Ошибка Git",
   "toast.done": "Git"
 }

@@ -61,6 +61,7 @@
   "sync.pull": "Pull incoming: {{count}}",
   "sync.push": "Push outgoing: {{count}}",
   "sync.both": "Pull incoming: {{behind}}, push outgoing: {{ahead}}",
+  "remote.unsupported": "Remote git needs a macOS or Linux server with a POSIX shell.",
   "toast.error": "Git error",
   "toast.done": "Git"
 }
