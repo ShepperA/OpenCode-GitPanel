@@ -64,6 +64,9 @@ module.exports = plugin.defineWindow((ctx) => {
   let selectedRepoId = ""
   let lastDiscoveryAt = 0
   let remotePosix = null
+  let hiddenSnapshot = {}
+  let hiddenSnapshotScope = ""
+  const restoresInFlight = {}
   let graphOpen = true
   const graphs = {}
 
@@ -131,31 +134,20 @@ module.exports = plugin.defineWindow((ctx) => {
     sortRepos()
   }
 
-  function hideRepo(repo) {
-    const next = { ...hiddenMap() }
-    next[repo.id] = { root: repo.root, name: repo.name || baseName(repo.root), rel: repo.rel || "" }
-    saveHidden(next)
-    dropHiddenRepos()
-    const current = selectedRepo()
-    if (current && graphOpen && !graphs[current.id]) {
-      task.spawn(() => loadGraph(current, GRAPH_PAGE, false))
-    }
-    changed.Fire()
+  function resetHiddenSnapshot() {
+    hiddenSnapshotScope = scopeKey()
+    hiddenSnapshot = { ...hiddenMap() }
   }
 
-  function unhideRepo(id) {
-    const entry = hiddenMap()[id]
-    const next = { ...hiddenMap() }
-    delete next[id]
-    saveHidden(next)
-    changed.Fire()
+  function restoreHiddenRepo(id, entry) {
     if (!entry || !entry.root) {
       task.spawn(() => refreshAll(false, true))
       return
     }
     const root = entry.root
-    const scanDir = directory || routedDirectory()
     const repoId = pathKey(root)
+    if (isHidden(repoId)) return
+    const scanDir = directory || routedDirectory()
     if (!repos.some((repo) => repo.id === repoId)) {
       repos.push({
         id: repoId,
@@ -168,24 +160,65 @@ module.exports = plugin.defineWindow((ctx) => {
       sortRepos()
       changed.Fire()
     }
+    if (restoresInFlight[repoId]) return
+    restoresInFlight[repoId] = true
     task.spawn(async () => {
-      let loaded
       try {
-        loaded = await loadRepo(root, scanDir)
-      } catch (cause) {
-        loaded = failedRepo(root, scanDir, cause)
+        let loaded
+        try {
+          loaded = await loadRepo(root, scanDir)
+        } catch (cause) {
+          loaded = failedRepo(root, scanDir, cause)
+        }
+        if (stopped || isHidden(repoId)) return
+        const index = repos.findIndex((repo) => repo.id === repoId)
+        if (index >= 0) repos[index] = loaded
+        else repos.push(loaded)
+        sortRepos()
+        const current = selectedRepo()
+        if (current && current.id === repoId && graphOpen && !graphs[repoId]) {
+          task.spawn(() => loadGraph(current, GRAPH_PAGE, false))
+        }
+        changed.Fire()
+      } finally {
+        delete restoresInFlight[repoId]
       }
-      if (stopped || isHidden(repoId)) return
-      const index = repos.findIndex((repo) => repo.id === repoId)
-      if (index >= 0) repos[index] = loaded
-      else repos.push(loaded)
-      sortRepos()
-      const current = selectedRepo()
-      if (current && current.id === repoId && graphOpen && !graphs[repoId]) {
-        task.spawn(() => loadGraph(current, GRAPH_PAGE, false))
-      }
-      changed.Fire()
     })
+  }
+
+  function syncHiddenRepos() {
+    const scope = scopeKey()
+    const next = hiddenMap()
+    const prev = hiddenSnapshotScope === scope ? hiddenSnapshot : { ...next }
+    hiddenSnapshotScope = scope
+    hiddenSnapshot = { ...next }
+    dropHiddenRepos()
+    for (const id of Object.keys(prev)) {
+      if (!Object.prototype.hasOwnProperty.call(next, id)) restoreHiddenRepo(id, prev[id])
+    }
+    const current = selectedRepo()
+    if (current && graphOpen && !graphs[current.id]) {
+      task.spawn(() => loadGraph(current, GRAPH_PAGE, false))
+    }
+  }
+
+  function hideRepo(repo) {
+    const next = { ...hiddenMap() }
+    next[repo.id] = { root: repo.root, name: repo.name || baseName(repo.root), rel: repo.rel || "" }
+    saveHidden(next)
+    syncHiddenRepos()
+    changed.Fire()
+  }
+
+  function unhideRepo(id) {
+    const entry = hiddenMap()[id]
+    const next = { ...hiddenMap() }
+    delete next[id]
+    saveHidden(next)
+    syncHiddenRepos()
+    changed.Fire()
+    if (entry) restoreHiddenRepo(id, entry)
+    else task.spawn(() => refreshAll(false, true))
   }
 
 
@@ -712,7 +745,7 @@ module.exports = plugin.defineWindow((ctx) => {
       if (seen[id]) return
       seen[id] = true
       if (isHidden(id)) return
-      let item = previous[id]
+      let item = previous[id] || repos.find((repo) => repo.id === id)
       if (item) {
         item.loading = true
       } else {
@@ -2045,30 +2078,12 @@ module.exports = plugin.defineWindow((ctx) => {
           ui.col({ key: "body", w: "full", grow: 1, minH: 0, scrollY: true, gap: 10, pad: 12 }, body),
         ])
       : header
-    const sections = [
-      { id: "repos", open: reposOpen, node: reposNode },
-      { id: "graph", open: graphOpen, node: graphPanelNode(props, !reposOpen) },
-    ]
-    if (hiddenNode) sections.push({ id: "hidden", open: hiddenOpen, node: hiddenNode })
-    const expandedSections = sections.filter((section) => section.open)
-    const collapsedSections = sections.filter((section) => !section.open)
-
-    if (expandedSections.length === 0) {
-      return ui.frame(
-        { key: "git-frame", w: "full", h: "full", direction: "col", fill: "bg-base" },
-        collapsedSections.map((section) => section.node),
-      )
-    }
-
-    const children = []
-    for (const section of expandedSections) {
-      if (section.id === "repos") {
-        children.push(ui.col({ key: "repos-wrap", w: "full", grow: 1, minH: 0, direction: "col", gap: 0 }, [reposNode]))
-      } else {
-        children.push(section.node)
-      }
-    }
-    for (const section of collapsedSections) children.push(section.node)
+    const reposWrapper = ui.col(
+      { key: "repos-wrap", w: "full", grow: reposOpen ? 1 : undefined, minH: 0, direction: "col", gap: 0 },
+      [reposNode],
+    )
+    const children = [reposWrapper, graphPanelNode(props, !reposOpen)]
+    if (hiddenNode) children.push(hiddenNode)
     return ui.frame({ key: "git-frame", w: "full", h: "full", direction: "col", fill: "bg-base" }, children)
   }
 
@@ -2079,7 +2094,7 @@ module.exports = plugin.defineWindow((ctx) => {
   })
 
   hiddenStore.Changed.Connect(() => {
-    dropHiddenRepos()
+    syncHiddenRepos()
     changed.Fire()
   })
 
@@ -2088,12 +2103,14 @@ module.exports = plugin.defineWindow((ctx) => {
     remotePosix = null
     if (next && next !== directory) {
       directory = next
+      resetHiddenSnapshot()
       task.spawn(() => refreshAll(false, true))
     }
     changed.Fire()
   })
 
   directory = routedDirectory()
+  resetHiddenSnapshot()
   task.spawn(() => refreshAll(false, true))
 
   // Refresh repository status while the panel is visible. Rescan the folder tree rarely.
